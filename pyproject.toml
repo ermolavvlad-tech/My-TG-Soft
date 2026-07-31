@@ -31,6 +31,8 @@ dev = [
 [project.scripts]
 my-tg-soft = "tg_parser_bot.__main__:main"
 my-tg-soft-keygen = "tg_parser_bot.keygen:main"
+my-tg-soft-doctor = "tg_parser_bot.doctor:main"
+my-tg-soft-setup = "tg_parser_bot.setup:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

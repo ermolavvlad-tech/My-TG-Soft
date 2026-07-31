@@ -115,6 +115,13 @@ class Database:
         with self._lock:
             self._connection.close()
 
+    def healthcheck(self) -> None:
+        with self._lock:
+            row = self._connection.execute("PRAGMA quick_check").fetchone()
+            if not row or str(row[0]).lower() != "ok":
+                raise RuntimeError(f"SQLite quick_check failed: {row[0] if row else 'no result'}")
+            self._connection.execute("SELECT 1").fetchone()
+
     def save_session(self, owner_id: int, encrypted_session: str, phone: str | None) -> None:
         with self._lock, self._connection:
             self._connection.execute(
@@ -227,7 +234,7 @@ class Database:
             row = self._connection.execute(
                 """
                 SELECT * FROM jobs
-                WHERE owner_id = ? AND status IN (?, ?, ?)
+                WHERE owner_id = ? AND status IN (?, ?, ?, ?)
                 ORDER BY created_at DESC LIMIT 1
                 """,
                 (
@@ -235,6 +242,7 @@ class Database:
                     JobStatus.COMPLETED.value,
                     JobStatus.CANCELLED.value,
                     JobStatus.INTERRUPTED.value,
+                    JobStatus.FAILED.value,
                 ),
             ).fetchone()
         if not row:
@@ -242,6 +250,18 @@ class Database:
         result = dict(row)
         result["options"] = json.loads(str(result.pop("options_json")))
         return result
+
+    def has_unfinished_jobs(self, owner_id: int) -> bool:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT 1 FROM jobs
+                WHERE owner_id = ? AND status IN (?, ?)
+                LIMIT 1
+                """,
+                (owner_id, JobStatus.QUEUED.value, JobStatus.RUNNING.value),
+            ).fetchone()
+        return row is not None
 
     def start_job(self, job_id: str) -> None:
         with self._lock, self._connection:

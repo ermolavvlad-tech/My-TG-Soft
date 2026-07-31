@@ -6,6 +6,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
@@ -54,7 +55,9 @@ class AuthStates(StatesGroup):
 
 class ParseStates(StatesGroup):
     target = State()
+    mode = State()
     message_limit = State()
+    period = State()
 
 
 class OwnerOnlyMiddleware(BaseMiddleware):
@@ -76,7 +79,9 @@ class OwnerOnlyMiddleware(BaseMiddleware):
                 await event.answer("Бот доступен только владельцу.")
             return None
         if chat is not None and chat.type != ChatType.PRIVATE:
-            if isinstance(event, Message):
+            if isinstance(event, CallbackQuery):
+                await event.answer("Используйте бота только в личном чате.", show_alert=True)
+            elif isinstance(event, Message):
                 await event.answer("Используйте бота только в личном чате.")
             return None
         return await handler(event, data)
@@ -117,8 +122,12 @@ def parse_mode_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def limit_keyboard(default_limit: int) -> InlineKeyboardMarkup:
-    values = sorted({1_000, 5_000, 10_000, 50_000, default_limit})
+def limit_keyboard(default_limit: int, max_limit: int) -> InlineKeyboardMarkup:
+    values = sorted(
+        value
+        for value in {1_000, 5_000, 10_000, 50_000, default_limit, max_limit}
+        if value <= max_limit
+    )
     builder = InlineKeyboardBuilder()
     for value in values:
         builder.button(text=f"{value:,}".replace(",", " "), callback_data=f"parse_limit:{value}")
@@ -244,6 +253,49 @@ def _cycle_photos(value: int) -> int:
     return sequence[(index + 1) % len(sequence)]
 
 
+def normalize_target(raw: str) -> str:
+    value = raw.strip()
+    if not value or len(value) > 250 or any(character.isspace() for character in value):
+        raise ValueError("Нужен @username, t.me-ссылка или Telegram chat ID без пробелов.")
+
+    if re.fullmatch(r"-\d{5,20}", value):
+        return value
+    if value.startswith("@"):
+        username = value[1:]
+        if re.fullmatch(r"[A-Za-z0-9_]{4,32}", username):
+            return f"@{username}"
+        raise ValueError("Некорректный Telegram username.")
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", value):
+        return f"@{value}"
+
+    candidate = value if "://" in value else f"https://{value}"
+    parsed = urlparse(candidate)
+    if parsed.scheme not in {"http", "https"} or (parsed.hostname or "").lower() not in {
+        "t.me",
+        "www.t.me",
+        "telegram.me",
+        "www.telegram.me",
+    }:
+        raise ValueError("Поддерживаются только @username и ссылки t.me/telegram.me.")
+    parts = [part for part in parsed.path.split("/") if part]
+    if not parts:
+        raise ValueError("В ссылке отсутствует имя чата или канала.")
+    if parts[0] == "s" and len(parts) >= 2:
+        parts = parts[1:]
+    if parts[0] == "c" and len(parts) >= 2 and parts[1].isdigit():
+        return f"-100{parts[1]}"
+    if parts[0] == "joinchat" and len(parts) < 2:
+        raise ValueError("В invite-ссылке отсутствует hash.")
+    if parts[0].startswith("+"):
+        return f"https://t.me/{parts[0]}"
+    if parts[0] == "joinchat":
+        return f"https://t.me/{'/'.join(parts[:2])}"
+    username = parts[0].lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9_]{4,32}", username):
+        raise ValueError("В ссылке указан некорректный Telegram username.")
+    return f"@{username}"
+
+
 def job_text(job: dict[str, Any]) -> str:
     title = job.get("target_title") or job.get("target_input") or "target"
     error = f"\n⚠️ {html.escape(str(job['error'])[:400])}" if job.get("error") else ""
@@ -341,6 +393,9 @@ def create_dispatcher(
             except TelegramBadRequest as exc:
                 if "message is not modified" not in str(exc).lower():
                     raise
+            finally:
+                if snapshot.stage in FINAL_STAGES:
+                    last_progress_update.pop(job_id, None)
 
         return update
 
@@ -351,17 +406,25 @@ def create_dispatcher(
             return
         try:
             result = exporter.export(job_id, file_format)
+            partial = job["status"] != JobStatus.COMPLETED.value
+            status_note = "\n⚠️ Частичный результат" if partial else ""
             await message.answer_document(
                 FSInputFile(result.path),
                 caption=(
-                    f"✅ <b>{result.rows}</b> контактов по фильтрам\nЗадание: <code>{job_id}</code>"
+                    f"✅ <b>{result.rows}</b> контактов по фильтрам{status_note}\n"
+                    f"Задание: <code>{job_id}</code>"
                 ),
             )
         except Exception as exc:
             await message.answer(f"❌ Ошибка экспорта: {html.escape(str(exc))}")
 
-    async def queue_job(message: Message, state: FSMContext, days: int | None) -> None:
+    async def queue_job(message: Message, state: FSMContext, days: int | None) -> str | None:
         data = await state.get_data()
+        required = {"target", "mode", "message_limit"}
+        if not required.issubset(data):
+            await state.clear()
+            await message.answer("Эта кнопка устарела. Начните новый парсинг: /parse")
+            return None
         filters = database.get_filters(settings.owner_telegram_id)
         options = ParseOptions(
             target=str(data["target"]),
@@ -377,11 +440,16 @@ def create_dispatcher(
         if message.bot is None:
             raise RuntimeError("Bot context is unavailable")
         callback = progress_callback(message.bot, message.chat.id, placeholder.message_id)
-        job_id = await jobs.submit(settings.owner_telegram_id, options, callback)
+        try:
+            job_id = await jobs.submit(settings.owner_telegram_id, options, callback)
+        except RuntimeError as exc:
+            await placeholder.edit_text(f"❌ {html.escape(str(exc))}")
+            return None
         await placeholder.edit_text(
             progress_text(job_id, Progress("queued", 0, 0, 0, options.target)),
             reply_markup=job_keyboard(job_id, running=True),
         )
+        return job_id
 
     @router.message(CommandStart())
     async def command_start(message: Message, state: FSMContext) -> None:
@@ -407,6 +475,7 @@ def create_dispatcher(
             "/export [id] [csv|xlsx] — скачать результат\n"
             "/cancel [id] — отменить\n"
             "/resume &lt;id&gt; — повторить/дополнить\n"
+            "/logout — отключить Telegram-аккаунт\n"
             "/status — состояние\n\n"
             "<b>Режимы</b>\n"
             "• Гибрид: участники + авторы сообщений (рекомендуется).\n"
@@ -422,7 +491,11 @@ def create_dispatcher(
     @router.message(Command("connect"))
     @router.message(F.text == BTN_CONNECT)
     async def command_connect(message: Message, state: FSMContext) -> None:
-        current = await telegram.status()
+        try:
+            current = await telegram.status()
+        except TelegramAuthorizationError as exc:
+            await message.answer(f"❌ {html.escape(str(exc))}")
+            return
         if current.authorized:
             await message.answer(
                 f"✅ Уже подключён: <b>{html.escape(current.display_name or '')}</b>\n"
@@ -498,6 +571,12 @@ def create_dispatcher(
 
     @router.message(Command("logout"))
     async def command_logout(message: Message) -> None:
+        if database.has_unfinished_jobs(settings.owner_telegram_id):
+            await message.answer(
+                "Сначала отмените активные и ожидающие задания через /jobs, "
+                "затем повторите /logout."
+            )
+            return
         keyboard = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
@@ -514,7 +593,16 @@ def create_dispatcher(
     @router.callback_query(F.data.startswith("logout:"))
     async def callback_logout(callback: CallbackQuery) -> None:
         if callback.data == "logout:confirm":
-            await telegram.log_out()
+            if database.has_unfinished_jobs(settings.owner_telegram_id):
+                await callback.answer(
+                    "Сначала отмените активные задания через /jobs.", show_alert=True
+                )
+                return
+            try:
+                await telegram.log_out()
+            except TelegramAuthorizationError as exc:
+                await callback.answer(str(exc), show_alert=True)
+                return
             if isinstance(callback.message, Message):
                 await callback.message.edit_text("✅ Telegram-аккаунт отключён.")
         elif isinstance(callback.message, Message):
@@ -530,6 +618,9 @@ def create_dispatcher(
     @router.callback_query(F.data.startswith("filter:"))
     async def callback_filter(callback: CallbackQuery) -> None:
         action = (callback.data or "").split(":", 1)[1]
+        if action not in {"premium", "bio", "gender", "photos", "done"}:
+            await callback.answer("Неизвестный фильтр", show_alert=True)
+            return
         filters = database.get_filters(settings.owner_telegram_id)
         if action == "done":
             if isinstance(callback.message, Message):
@@ -555,7 +646,12 @@ def create_dispatcher(
     @router.message(Command("parse"))
     @router.message(F.text == BTN_PARSE)
     async def command_parse(message: Message, state: FSMContext) -> None:
-        if not (await telegram.status()).authorized:
+        try:
+            authorized = (await telegram.status()).authorized
+        except TelegramAuthorizationError as exc:
+            await message.answer(f"❌ {html.escape(str(exc))}")
+            return
+        if not authorized:
             await message.answer("Сначала подключите Telegram-аккаунт: /connect")
             return
         await state.set_state(ParseStates.target)
@@ -567,28 +663,40 @@ def create_dispatcher(
 
     @router.message(ParseStates.target)
     async def parse_target(message: Message, state: FSMContext) -> None:
-        target = (message.text or "").strip()
-        if not target or len(target) > 250 or "\n" in target:
-            await message.answer("Нужен @username или t.me-ссылка.")
+        try:
+            target = normalize_target(message.text or "")
+        except ValueError as exc:
+            await message.answer(html.escape(str(exc)))
             return
         await state.update_data(target=target)
+        await state.set_state(ParseStates.mode)
         await message.answer(
             "Выберите режим. <b>Гибрид</b> даёт максимальное покрытие.",
             reply_markup=parse_mode_keyboard(),
         )
 
-    @router.callback_query(F.data.startswith("parse_mode:"))
+    @router.callback_query(ParseStates.mode, F.data.startswith("parse_mode:"))
     async def callback_parse_mode(callback: CallbackQuery, state: FSMContext) -> None:
         mode = (callback.data or "").split(":", 1)[1]
         if mode not in {item.value for item in ParseMode}:
             await callback.answer("Неверный режим", show_alert=True)
             return
         await state.update_data(mode=mode)
+        if mode == ParseMode.PARTICIPANTS.value:
+            await state.update_data(message_limit=settings.default_message_limit)
+            if isinstance(callback.message, Message):
+                job_id = await queue_job(callback.message, state, None)
+                await callback.answer("Задание создано" if job_id else "Не удалось создать")
+            else:
+                await callback.answer()
+            return
         await state.set_state(ParseStates.message_limit)
         if isinstance(callback.message, Message):
             await callback.message.edit_text(
                 "Сколько сообщений просмотреть? Можно ввести своё число.",
-                reply_markup=limit_keyboard(settings.default_message_limit),
+                reply_markup=limit_keyboard(
+                    settings.default_message_limit, settings.max_message_limit
+                ),
             )
         await callback.answer()
 
@@ -599,6 +707,7 @@ def create_dispatcher(
             )
             return
         await state.update_data(message_limit=value)
+        await state.set_state(ParseStates.period)
         await message.answer("За какой период?", reply_markup=days_keyboard())
 
     @router.message(ParseStates.message_limit)
@@ -609,22 +718,43 @@ def create_dispatcher(
             return
         await accept_limit(int(raw), message, state)
 
-    @router.callback_query(F.data.startswith("parse_limit:"))
+    @router.callback_query(ParseStates.message_limit, F.data.startswith("parse_limit:"))
     async def callback_parse_limit(callback: CallbackQuery, state: FSMContext) -> None:
-        value = int((callback.data or "").split(":", 1)[1])
+        try:
+            value = int((callback.data or "").split(":", 1)[1])
+        except ValueError:
+            await callback.answer("Некорректный лимит", show_alert=True)
+            return
+        if not 1 <= value <= settings.max_message_limit:
+            await callback.answer(
+                f"Допустимо от 1 до {settings.max_message_limit}", show_alert=True
+            )
+            return
         await state.update_data(message_limit=value)
+        await state.set_state(ParseStates.period)
         if isinstance(callback.message, Message):
             await callback.message.edit_text("За какой период?", reply_markup=days_keyboard())
         await callback.answer()
 
-    @router.callback_query(F.data.startswith("parse_days:"))
+    @router.callback_query(ParseStates.period, F.data.startswith("parse_days:"))
     async def callback_parse_days(callback: CallbackQuery, state: FSMContext) -> None:
-        days_value = int((callback.data or "").split(":", 1)[1])
+        try:
+            days_value = int((callback.data or "").split(":", 1)[1])
+        except ValueError:
+            await callback.answer("Некорректный период", show_alert=True)
+            return
+        if days_value not in {0, 7, 30, 90}:
+            await callback.answer("Некорректный период", show_alert=True)
+            return
         if not isinstance(callback.message, Message):
             await callback.answer()
             return
-        await queue_job(callback.message, state, days_value or None)
-        await callback.answer("Задание создано")
+        job_id = await queue_job(callback.message, state, days_value or None)
+        await callback.answer("Задание создано" if job_id else "Не удалось создать")
+
+    @router.callback_query(F.data.startswith("parse_"))
+    async def callback_stale_parse(callback: CallbackQuery) -> None:
+        await callback.answer("Кнопка устарела. Начните заново: /parse", show_alert=True)
 
     @router.callback_query(F.data == "flow:cancel")
     async def callback_flow_cancel(callback: CallbackQuery, state: FSMContext) -> None:
@@ -697,7 +827,7 @@ def create_dispatcher(
         callback = progress_callback(message.bot, message.chat.id, placeholder.message_id)
         try:
             await jobs.resume(job_id, settings.owner_telegram_id, callback)
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, RuntimeError) as exc:
             await placeholder.edit_text(f"❌ {html.escape(str(exc))}")
             return
         await placeholder.edit_text(
@@ -737,6 +867,8 @@ async def configure_commands(bot: Bot) -> None:
             BotCommand(command="jobs", description="Задания"),
             BotCommand(command="export", description="Скачать CSV/XLSX"),
             BotCommand(command="cancel", description="Отменить задание"),
+            BotCommand(command="resume", description="Повторить задание"),
+            BotCommand(command="logout", description="Отключить Telegram-аккаунт"),
             BotCommand(command="status", description="Статус"),
             BotCommand(command="help", description="Помощь"),
         ]

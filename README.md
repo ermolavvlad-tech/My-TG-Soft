@@ -33,12 +33,18 @@ Telegram-бот для сбора доступных профилей из гр�
 
 ```bash
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -e .
-cp .env.example .env
-.venv/bin/python -m tg_parser_bot.keygen
+.venv/bin/python -m pip install .
+.venv/bin/python -m tg_parser_bot.setup
 ```
 
-Вставить секреты и сгенерированный ключ в `.env`, затем:
+Мастер запросит четыре значения, проверит формат, сам создаст ключ шифрования и сохранит
+`.env` с правами `0600`. Перед запуском можно проверить конфигурацию и Bot API:
+
+```bash
+.venv/bin/python -m tg_parser_bot.doctor --online
+```
+
+Затем:
 
 ```bash
 .venv/bin/python -m tg_parser_bot
@@ -49,13 +55,13 @@ cp .env.example .env
 ### 3. Или запустить Docker
 
 ```bash
-cp .env.example .env
-# заполнить .env
+# сначала создать .env через setup выше или заполнить .env.example вручную
 docker compose up -d --build
 docker compose logs -f bot
 ```
 
-База, экспорты и зашифрованная сессия живут в `./data`, подключённой как volume.
+База, экспорты и зашифрованная сессия живут в Docker volume `tg_parser_data`. Результаты
+выдаются непосредственно в боте. `docker compose ps` показывает состояние healthcheck.
 
 ## Работа в боте
 
@@ -67,6 +73,9 @@ docker compose logs -f bot
 - `/cancel [job_id]` — отмена;
 - `/resume <job_id>` — повтор или дополнение частичного результата;
 - `/logout` — отозвать сессию и удалить её из базы.
+
+В режиме `participants` задание запускается сразу после выбора режима. В `hybrid` и
+`messages` бот дополнительно спрашивает лимит сообщений и период.
 
 ## Границы Telegram
 
@@ -85,12 +94,13 @@ docker compose logs -f bot
 ## Разработка
 
 ```bash
-.venv/bin/python -m pip install -e ".[dev]"
+.venv/bin/python -m pip install ".[dev]"
 make check
 .venv/bin/python -m build
 ```
 
-CI проверяет Ruff, форматирование, mypy, pytest и сборку пакета на Python 3.12.
+CI проверяет Ruff, форматирование, mypy и pytest на Python 3.11–3.14, собирает пакет,
+Docker-образ и отдельно проверяет запись в постоянный volume непривилегированным процессом.
 
 ## Безопасность
 

@@ -3,16 +3,22 @@
 ## Каталоги
 
 - `.env` — секреты; не входит в Git.
-- `data/tg_parser.sqlite3` — база и зашифрованная Telegram-сессия.
-- `data/exports/` — созданные CSV/XLSX.
+- `data/tg_parser.sqlite3` — база при локальном запуске; в Docker находится в volume.
+- `data/exports/` — локальные CSV/XLSX; в Docker файлы отправляются прямо через бота.
 
 ## Запуск и остановка
 
 ```bash
+.venv/bin/python -m tg_parser_bot.doctor --online
 docker compose up -d --build
+docker compose ps
 docker compose logs -f --tail=200 bot
 docker compose stop
 ```
+
+`doctor --online` проверяет формат конфигурации, запись/целостность SQLite, шифрование,
+`BOT_TOKEN` через Bot API и состояние сохранённой пользовательской сессии. Без `--online`
+команда не обращается в сеть и используется Docker healthcheck.
 
 При корректной остановке активное задание помечается `interrupted`. После запуска его
 можно повторить кнопкой или `/resume <job_id>`. Уже сохранённые строки перезаписываются
@@ -23,7 +29,15 @@ docker compose stop
 Для полного backup нужны одновременно:
 
 1. `.env` или значение `SESSION_ENCRYPTION_KEY` из хранилища секретов;
-2. весь каталог `data/`.
+2. Docker volume `tg_parser_data` или весь каталог `data/` при локальном запуске.
+
+Скопировать данные из работающего контейнера:
+
+```bash
+docker compose cp bot:/app/data ./my-tg-soft-backup
+```
+
+При восстановлении возвращайте каталог целиком вместе с исходным ключом шифрования.
 
 Без исходного `SESSION_ENCRYPTION_KEY` восстановить Telegram-сессию из базы нельзя. В этом случае
 нужно удалить старую запись `telegram_sessions` и пройти `/connect` заново.
@@ -45,7 +59,9 @@ docker compose stop
 
 ## Диагностика
 
-- `Configuration error`: проверить все обязательные поля `.env` и ключ Fernet.
+- `Startup error`: запустить `python -m tg_parser_bot.doctor --online`; команда различает
+  ошибку `.env`, Bot API, сети, SQLite и пользовательской сессии.
 - `CHAT_ADMIN_REQUIRED`: список скрыт; использовать `messages` или `hybrid`.
 - `CHANNEL_PRIVATE`: аккаунт не вступил в цель или не видит её.
 - `Cannot decrypt`: не совпадает `SESSION_ENCRYPTION_KEY`.
+- Старая inline-кнопка показывает предупреждение: начать новый сценарий через `/parse`.

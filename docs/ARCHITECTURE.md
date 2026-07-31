@@ -22,8 +22,10 @@ One Python process contains four deliberately small components:
    network service, queue, or operational moving parts are required. Interrupted jobs can
    be restarted from the bot.
 
-Docker uses one application container and a persistent `./data` volume. The design can be
-split into PostgreSQL/Redis workers later without changing parsing or export contracts.
+Docker uses one non-root application container and a persistent named `tg_parser_data` volume.
+The root filesystem is read-only, Linux capabilities are dropped, and an offline healthcheck
+validates configuration, encryption, and SQLite. The design can be split into PostgreSQL/Redis
+workers later without changing parsing or export contracts.
 
 ## Collection strategy
 

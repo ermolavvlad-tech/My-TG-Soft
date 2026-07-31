@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -64,7 +66,7 @@ def _matches(row: dict[str, Any], filters: ParseFilters) -> bool:
 
 
 def _safe_spreadsheet_value(value: Any) -> Any:
-    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
+    if isinstance(value, str) and value.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
         return f"'{value}"
     return value
 
@@ -107,12 +109,18 @@ class Exporter:
             if _matches(row, filters)
         ]
         path = self.export_dir / f"telegram_contacts_{job_id}.{file_format}"
-        if file_format == "csv":
-            self._write_csv(path, rows)
-        elif file_format == "xlsx":
-            self._write_xlsx(path, rows)
-        else:
-            raise ValueError(f"Unsupported export format: {file_format}")
+        temporary = path.with_name(f".{path.stem}.{uuid.uuid4().hex}.tmp{path.suffix}")
+        try:
+            if file_format == "csv":
+                self._write_csv(temporary, rows)
+            elif file_format == "xlsx":
+                self._write_xlsx(temporary, rows)
+            else:
+                raise ValueError(f"Unsupported export format: {file_format}")
+            temporary.replace(path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                temporary.unlink()
         return ExportResult(path, len(rows))
 
     @staticmethod

@@ -46,3 +46,14 @@ def test_message_contact_requires_business_context() -> None:
         require_business_intent=True,
     )
     assert [item.value for item in contacts] == ["test@example.com"]
+
+
+def test_message_business_context_must_be_close_to_contact() -> None:
+    text = "По вопросам рекламы пишите в личку. " + ("обычный текст " * 30)
+    text += "Случайно упомянут someone@example.com в конце сообщения."
+
+    assert not extract_public_contacts(
+        text,
+        source="message:1:3",
+        require_business_intent=True,
+    )

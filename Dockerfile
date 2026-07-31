@@ -16,4 +16,6 @@ RUN mkdir -p /app/data/exports && chown -R app:app /app
 USER app
 
 VOLUME ["/app/data"]
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
+    CMD ["python", "-m", "tg_parser_bot.doctor"]
 CMD ["python", "-m", "tg_parser_bot"]

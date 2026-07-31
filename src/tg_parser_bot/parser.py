@@ -27,6 +27,10 @@ class ParseCancelled(Exception):
     """Internal cooperative cancellation signal."""
 
 
+class ParseTargetError(RuntimeError):
+    """Human-readable error for an inaccessible or unsupported target."""
+
+
 @dataclass(frozen=True, slots=True)
 class Progress:
     stage: str
@@ -85,7 +89,7 @@ class TelegramParser:
 
         await self._check_cancel(cancel_event)
         await progress(Progress("resolving", 0, 0, 0, options.target))
-        entity = await self.client.get_entity(options.target)
+        entity = await self._resolve_target(options.target)
         title = self._entity_title(entity)
         target_id = str(utils.get_peer_id(entity))
         self.database.set_resolved_target(job_id, title, target_id)
@@ -97,9 +101,14 @@ class TelegramParser:
                     entity, candidates, options.max_users, cancel_event, progress
                 )
             except ChatAdminRequiredError:
+                suffix = (
+                    "Продолжаю по сообщениям."
+                    if options.mode is ParseMode.HYBRID
+                    else "Запустите режим «По сообщениям» или «Гибрид»."
+                )
                 warning = (
                     "Telegram не отдал список участников: нужны права администратора "
-                    "или список скрыт. Продолжаю по сообщениям."
+                    f"или список скрыт. {suffix}"
                 )
                 warnings.append(warning)
                 await progress(Progress("warning", len(candidates), 0, 0, warning))
@@ -110,14 +119,24 @@ class TelegramParser:
 
         if options.mode in {ParseMode.HYBRID, ParseMode.MESSAGES}:
             await progress(Progress("messages", len(candidates), 0, 0, title))
-            await self._collect_messages(
-                entity,
-                candidates,
-                options,
-                source="message_author",
-                cancel_event=cancel_event,
-                progress=progress,
-            )
+            try:
+                await self._collect_messages(
+                    entity,
+                    candidates,
+                    options,
+                    source="message_author",
+                    cancel_event=cancel_event,
+                    progress=progress,
+                )
+            except RPCError as exc:
+                if not candidates:
+                    raise ParseTargetError(
+                        f"Telegram не дал прочитать историю: {type(exc).__name__}. "
+                        "Проверьте доступ аккаунта к чату."
+                    ) from exc
+                warning = f"История прочитана частично: Telegram вернул {type(exc).__name__}."
+                warnings.append(warning)
+                await progress(Progress("warning", len(candidates), 0, 0, warning))
 
             if options.include_linked_discussion:
                 linked = await self._linked_discussion(entity)
@@ -131,16 +150,31 @@ class TelegramParser:
                             self._entity_title(linked),
                         )
                     )
-                    await self._collect_messages(
-                        linked,
-                        candidates,
-                        options,
-                        source="linked_discussion",
-                        cancel_event=cancel_event,
-                        progress=progress,
-                    )
+                    try:
+                        await self._collect_messages(
+                            linked,
+                            candidates,
+                            options,
+                            source="linked_discussion",
+                            cancel_event=cancel_event,
+                            progress=progress,
+                        )
+                    except RPCError as exc:
+                        warning = (
+                            "Связанное обсуждение прочитано частично или недоступно: "
+                            f"{type(exc).__name__}."
+                        )
+                        warnings.append(warning)
+                        await progress(Progress("warning", len(candidates), 0, 0, warning))
 
         discovered = len(candidates)
+        if discovered == 0:
+            warning = (
+                "Доступных пользователей не найдено. Проверьте режим, период и доступ "
+                "подключённого аккаунта к истории."
+            )
+            warnings.append(warning)
+            await progress(Progress("warning", 0, 0, 0, warning))
         processed = 0
         matched = 0
         self.database.update_progress(
@@ -169,7 +203,6 @@ class TelegramParser:
             if processed == discovered or processed % 10 == 0:
                 await progress(Progress("enriching", discovered, processed, matched, title))
 
-        await progress(Progress("completed", discovered, processed, matched, title))
         return ParseResult(discovered, processed, matched, tuple(warnings))
 
     async def _collect_participants(
@@ -180,13 +213,15 @@ class TelegramParser:
         cancel_event: asyncio.Event,
         progress: ProgressCallback,
     ) -> None:
+        last_reported = 0
         async for user in self.client.iter_participants(entity):
             await self._check_cancel(cancel_event)
             if isinstance(user, types.User):
-                self._add_candidate(candidates, user, "participant")
+                self._add_candidate(candidates, user, "participant", max_users=max_users)
             if len(candidates) >= max_users:
                 break
-            if len(candidates) % 250 == 0:
+            if len(candidates) - last_reported >= 250:
+                last_reported = len(candidates)
                 await progress(Progress("participants", len(candidates), 0, 0))
 
     async def _collect_messages(
@@ -212,7 +247,12 @@ class TelegramParser:
                 with contextlib.suppress(RPCError, ValueError):
                     sender = await message.get_sender()
             if isinstance(sender, types.User):
-                candidate = self._add_candidate(candidates, sender, source)
+                candidate = self._add_candidate(
+                    candidates,
+                    sender,
+                    source,
+                    max_users=options.max_users,
+                )
                 if candidate:
                     timestamp = message_date.isoformat() if message_date else None
                     candidate.observation.message_count += 1
@@ -239,19 +279,21 @@ class TelegramParser:
                 await progress(
                     Progress(source, len(candidates), 0, 0, f"просмотрено {scanned} сообщений")
                 )
-            if len(candidates) >= options.max_users:
-                break
 
     def _add_candidate(
         self,
         candidates: dict[int, _Candidate],
         user: types.User,
         source: str,
+        *,
+        max_users: int | None = None,
     ) -> _Candidate | None:
         if not user.id:
             return None
         candidate = candidates.get(user.id)
         if candidate is None:
+            if max_users is not None and len(candidates) >= max_users:
+                return None
             profile = self._profile_from_user(user)
             candidate = _Candidate(user, UserObservation(profile=profile, sources={source}))
             candidates[user.id] = candidate
@@ -330,19 +372,56 @@ class TelegramParser:
         except (RPCError, ValueError):
             profile.photos_count = 1 if getattr(candidate.user, "photo", None) else 0
 
-        candidate.observation.contacts.extend(
-            extract_public_contacts(profile.bio, source="profile_bio")
+        self._append_contacts(
+            candidate.observation,
+            extract_public_contacts(profile.bio, source="profile_bio"),
         )
         if profile.phone:
             normalized = profile.phone if profile.phone.startswith("+") else f"+{profile.phone}"
-            candidate.observation.contacts.append(
-                PublicContact(
-                    kind="telegram_phone",
-                    value=normalized,
-                    source="telegram_profile",
-                    evidence="Telegram API returned this phone to the authorized account",
-                )
+            self._append_contacts(
+                candidate.observation,
+                [
+                    PublicContact(
+                        kind="telegram_phone",
+                        value=normalized,
+                        source="telegram_profile",
+                        evidence="Telegram API returned this phone to the authorized account",
+                    )
+                ],
             )
+
+    async def _resolve_target(self, target: str) -> types.Chat | types.Channel:
+        entity_input: str | int = target
+        if target.lstrip("-").isdigit():
+            entity_input = int(target)
+        try:
+            entity = await self.client.get_entity(entity_input)
+        except (OSError, TypeError, ValueError) as exc:
+            raise ParseTargetError(
+                "Не удалось найти чат или канал. Проверьте @username/ссылку и доступ аккаунта."
+            ) from exc
+        except RPCError as exc:
+            raise ParseTargetError(
+                f"Telegram не открыл цель: {type(exc).__name__}. "
+                "Аккаунт должен иметь доступ к этому чату или каналу."
+            ) from exc
+        if not isinstance(entity, (types.Chat, types.Channel)):
+            raise ParseTargetError("Цель должна быть группой, супергруппой или каналом.")
+        return entity
+
+    @staticmethod
+    def _append_contacts(
+        observation: UserObservation,
+        contacts: list[PublicContact],
+    ) -> None:
+        existing = {
+            (contact.kind, contact.value, contact.source) for contact in observation.contacts
+        }
+        for contact in contacts:
+            key = (contact.kind, contact.value, contact.source)
+            if key not in existing and len(observation.contacts) < 50:
+                observation.contacts.append(contact)
+                existing.add(key)
 
     async def _call_with_flood_wait(
         self,
@@ -381,7 +460,7 @@ class TelegramParser:
             return None
         try:
             full = await self.client(functions.channels.GetFullChannelRequest(entity))
-        except RPCError:
+        except (OSError, RPCError):
             return None
         linked_id = getattr(full.full_chat, "linked_chat_id", None)
         if not linked_id:

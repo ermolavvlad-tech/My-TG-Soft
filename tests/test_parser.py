@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -7,10 +8,11 @@ from typing import Any, cast
 
 import pytest
 from telethon import TelegramClient, functions, types
+from telethon.errors import FloodWaitError
 
 from tg_parser_bot.database import Database
 from tg_parser_bot.models import ParseFilters, ParseMode, ParseOptions
-from tg_parser_bot.parser import TelegramParser
+from tg_parser_bot.parser import ParseCancelled, ParseTargetError, Progress, TelegramParser
 
 
 class FakeMessage:
@@ -102,3 +104,80 @@ async def test_hybrid_parser_merges_sources_and_enriches(database: Database) -> 
         "anna@example.com",
         "+79991234567",
     }
+
+
+@pytest.mark.asyncio
+async def test_parser_rejects_user_as_target(database: Database) -> None:
+    fake = FakeClient()
+    fake.target = fake.alice  # type: ignore[assignment]
+    options = ParseOptions(target="@anna", mode=ParseMode.MESSAGES, message_limit=100)
+    job_id = database.create_job(42, options)
+    parser = TelegramParser(cast(TelegramClient, fake), database, request_delay_seconds=0)
+
+    with pytest.raises(ParseTargetError, match="группой"):
+        await parser.parse(job_id, options)
+
+
+@pytest.mark.asyncio
+async def test_empty_history_completes_with_actionable_warning(database: Database) -> None:
+    class EmptyClient(FakeClient):
+        async def iter_messages(self, _: Any, *, limit: int) -> AsyncIterator[FakeMessage]:
+            if False:
+                yield FakeMessage(1, self.alice, "")
+
+    fake = EmptyClient()
+    options = ParseOptions(target="@empty", mode=ParseMode.MESSAGES, message_limit=100)
+    job_id = database.create_job(42, options)
+    parser = TelegramParser(cast(TelegramClient, fake), database, request_delay_seconds=0)
+
+    result = await parser.parse(job_id, options)
+
+    assert result.discovered == 0
+    assert any("не найдено" in warning for warning in result.warnings)
+
+
+@pytest.mark.asyncio
+async def test_user_cap_still_scans_activity_for_already_discovered_users(
+    database: Database,
+) -> None:
+    class CappedClient(FakeClient):
+        async def iter_messages(self, _: Any, *, limit: int) -> AsyncIterator[FakeMessage]:
+            yield FakeMessage(10, self.bob, "Новое лицо сверх лимита")
+            yield FakeMessage(9, self.alice, "Сообщение уже найденного участника")
+
+    fake = CappedClient()
+    options = ParseOptions(
+        target="@capped",
+        mode=ParseMode.HYBRID,
+        message_limit=100,
+        max_users=1,
+    )
+    job_id = database.create_job(42, options)
+    parser = TelegramParser(cast(TelegramClient, fake), database, request_delay_seconds=0)
+
+    result = await parser.parse(job_id, options)
+    rows = database.list_job_results(job_id)
+
+    assert result.discovered == 1
+    assert [row["telegram_user_id"] for row in rows] == [1]
+    assert rows[0]["message_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_flood_wait_can_be_cancelled(database: Database) -> None:
+    class FloodClient(FakeClient):
+        async def __call__(self, request: Any) -> Any:
+            raise FloodWaitError(request, capture=60)
+
+    fake = FloodClient()
+    options = ParseOptions(target="@flood", mode=ParseMode.MESSAGES, message_limit=100)
+    job_id = database.create_job(42, options)
+    parser = TelegramParser(cast(TelegramClient, fake), database, request_delay_seconds=0)
+    cancel_event = asyncio.Event()
+
+    async def progress(snapshot: Progress) -> None:
+        if snapshot.stage == "flood_wait":
+            cancel_event.set()
+
+    with pytest.raises(ParseCancelled):
+        await parser.parse(job_id, options, cancel_event=cancel_event, progress=progress)

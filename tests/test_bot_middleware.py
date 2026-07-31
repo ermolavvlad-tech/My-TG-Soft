@@ -7,7 +7,7 @@ import pytest
 from aiogram.enums import ChatType
 from aiogram.types import TelegramObject
 
-from tg_parser_bot.bot import OwnerOnlyMiddleware
+from tg_parser_bot.bot import OwnerOnlyMiddleware, normalize_target
 
 
 @pytest.mark.asyncio
@@ -54,3 +54,28 @@ async def test_owner_group_chat_is_rejected() -> None:
 
     assert result is None
     assert not called
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("@example_chat", "@example_chat"),
+        ("example_chat", "@example_chat"),
+        ("https://t.me/example_chat/123?single", "@example_chat"),
+        ("t.me/s/example_chat/123", "@example_chat"),
+        ("https://t.me/c/1234567890/42", "-1001234567890"),
+        ("-1001234567890", "-1001234567890"),
+        ("https://t.me/+inviteHash", "https://t.me/+inviteHash"),
+    ],
+)
+def test_normalize_target(raw: str, expected: str) -> None:
+    assert normalize_target(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["", "https://example.com/chat", "@bad name", "https://t.me/", "t.me/joinchat"],
+)
+def test_normalize_target_rejects_invalid_values(raw: str) -> None:
+    with pytest.raises(ValueError):
+        normalize_target(raw)
