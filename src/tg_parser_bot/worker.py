@@ -8,8 +8,8 @@ from collections.abc import Awaitable, Callable
 from tg_parser_bot.config import Settings
 from tg_parser_bot.database import Database
 from tg_parser_bot.models import JobStatus, ParseOptions
-from tg_parser_bot.parser import ParseCancelled, Progress, TelegramParser
-from tg_parser_bot.telegram_client import TelegramClientManager
+from tg_parser_bot.parser import ParseCancelled, ParseTargetError, Progress, TelegramParser
+from tg_parser_bot.telegram_client import TelegramAuthorizationError, TelegramClientManager
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,24 @@ class JobManager:
 
     async def shutdown(self) -> None:
         self._stopping = True
+        while True:
+            try:
+                queued_job_id = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            try:
+                if queued_job_id is not None:
+                    queued_job = self.database.get_job(queued_job_id)
+                    if queued_job and queued_job["status"] == JobStatus.QUEUED.value:
+                        self.database.finish_job(
+                            queued_job_id,
+                            JobStatus.INTERRUPTED,
+                            "Application shut down before the queued job started",
+                        )
+                    self._cancelled_queued.discard(queued_job_id)
+                    self._callbacks.pop(queued_job_id, None)
+            finally:
+                self._queue.task_done()
         if self._active_task and not self._active_task.done():
             self._active_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -62,6 +80,8 @@ class JobManager:
         options: ParseOptions,
         callback: JobProgressCallback | None = None,
     ) -> str:
+        if self._stopping or not self._worker_task or self._worker_task.done():
+            raise RuntimeError("Обработчик заданий сейчас не запущен")
         job_id = self.database.create_job(owner_id, options)
         if callback:
             self._callbacks[job_id] = callback
@@ -74,6 +94,8 @@ class JobManager:
         owner_id: int,
         callback: JobProgressCallback | None = None,
     ) -> None:
+        if self._stopping or not self._worker_task or self._worker_task.done():
+            raise RuntimeError("Обработчик заданий сейчас не запущен")
         job = self.database.get_job(job_id, owner_id)
         if not job:
             raise KeyError(job_id)
@@ -112,6 +134,13 @@ class JobManager:
             try:
                 if job_id is None:
                     return
+                if self._stopping:
+                    self.database.finish_job(
+                        job_id,
+                        JobStatus.INTERRUPTED,
+                        "Application shut down before the queued job started",
+                    )
+                    continue
                 if job_id in self._cancelled_queued:
                     self._cancelled_queued.discard(job_id)
                     continue
@@ -190,6 +219,10 @@ class JobManager:
             self.database.finish_job(job_id, status, error)
             if not self._stopping:
                 await report(terminal_progress("cancelled", "Отменено владельцем"))
+        except (ParseTargetError, TelegramAuthorizationError) as exc:
+            message = str(exc)
+            self.database.finish_job(job_id, JobStatus.FAILED, message[:1000])
+            await report(terminal_progress("failed", message[:500]))
         except Exception as exc:
             logger.exception("Parser job %s failed", job_id)
             message = f"{type(exc).__name__}: {exc}"

@@ -11,19 +11,56 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e ".[dev]"
+      - run: python -m pip install ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
       - run: mypy src
       - run: pytest
-      - run: python -m build
+      - if: matrix.python-version == '3.12'
+        run: python -m build
         env:
           PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      - if: matrix.python-version == '3.12'
+        name: Install from a Unicode path
+        run: |
+          cp -R . "$RUNNER_TEMP/Парсер контактов"
+          python -m pip install --force-reinstall --no-deps "$RUNNER_TEMP/Парсер контактов"
+          python -c "import tg_parser_bot; print(tg_parser_bot.__version__)"
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t my-tg-soft:ci .
+      - name: Validate Compose
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+      - name: Verify non-root runtime and persistent volume
+        run: |
+          docker volume create my-tg-soft-ci-data
+          docker run --rm \
+            --mount source=my-tg-soft-ci-data,target=/app/data \
+            -e BOT_TOKEN=123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi \
+            -e OWNER_TELEGRAM_ID=1 \
+            -e TELEGRAM_API_ID=1 \
+            -e TELEGRAM_API_HASH=00000000000000000000000000000000 \
+            -e SESSION_ENCRYPTION_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= \
+            --entrypoint python \
+            my-tg-soft:ci -m tg_parser_bot.doctor
+      - if: always()
+        run: docker volume rm -f my-tg-soft-ci-data

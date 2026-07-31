@@ -23,7 +23,7 @@ def _observation(user_id: int, *, premium: bool, photos: int) -> UserObservation
         profile=UserProfile(
             telegram_user_id=user_id,
             username=f"user{user_id}",
-            first_name="=Formula" if user_id == 1 else "Bob",
+            first_name="\t=Formula" if user_id == 1 else "Bob",
             premium=premium,
             photos_count=photos,
             bio="Пишите owner@example.com" if user_id == 1 else None,
@@ -56,6 +56,18 @@ def test_filters_and_encrypted_session_metadata(database: Database) -> None:
 
     assert database.get_filters(42) == filters
     assert database.load_session(42)["encrypted_session"] == "encrypted"  # type: ignore[index]
+    database.healthcheck()
+
+
+def test_failed_job_with_partial_rows_is_exportable(database: Database) -> None:
+    job_id = database.create_job(42, ParseOptions(target="@example"))
+    database.upsert_observation(job_id, _observation(1, premium=True, photos=2))
+    database.finish_job(job_id, JobStatus.FAILED, "network error")
+
+    latest = database.latest_exportable_job(42)
+
+    assert latest is not None
+    assert latest["id"] == job_id
 
 
 def test_csv_and_xlsx_export_apply_job_filters(database: Database, tmp_path: Path) -> None:

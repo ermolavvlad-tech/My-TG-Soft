@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,24 @@ def _required(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
         raise ConfigurationError(f"Environment variable {name} is required")
+    return value
+
+
+def validate_bot_token(value: str) -> str:
+    value = value.strip()
+    if not re.fullmatch(r"\d{5,16}:[A-Za-z0-9_-]{20,}", value):
+        raise ConfigurationError(
+            "BOT_TOKEN has an invalid format; copy the complete token from @BotFather"
+        )
+    return value
+
+
+def validate_telegram_api_hash(value: str) -> str:
+    value = value.strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", value):
+        raise ConfigurationError(
+            "TELEGRAM_API_HASH must contain 32 hexadecimal characters from my.telegram.org/apps"
+        )
     return value
 
 
@@ -89,11 +108,17 @@ class Settings:
         if default_limit > max_limit:
             raise ConfigurationError("DEFAULT_MESSAGE_LIMIT cannot exceed MAX_MESSAGE_LIMIT")
 
+        log_level = os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO"
+        if log_level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ConfigurationError(
+                "LOG_LEVEL must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL"
+            )
+
         settings = cls(
-            bot_token=_required("BOT_TOKEN"),
+            bot_token=validate_bot_token(_required("BOT_TOKEN")),
             owner_telegram_id=_positive_int("OWNER_TELEGRAM_ID"),
             telegram_api_id=_positive_int("TELEGRAM_API_ID"),
-            telegram_api_hash=_required("TELEGRAM_API_HASH"),
+            telegram_api_hash=validate_telegram_api_hash(_required("TELEGRAM_API_HASH")),
             session_encryption_key=encryption_key,
             database_path=Path(os.getenv("DATABASE_PATH", "data/tg_parser.sqlite3")),
             export_dir=Path(os.getenv("EXPORT_DIR", "data/exports")),
@@ -102,7 +127,7 @@ class Settings:
             max_users_per_job=_positive_int("MAX_USERS_PER_JOB", 10_000),
             request_delay_seconds=_positive_float("REQUEST_DELAY_SECONDS", 0.2),
             gender_inference_enabled=_boolean("GENDER_INFERENCE_ENABLED", True),
-            log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+            log_level=log_level,
         )
         settings.database_path.parent.mkdir(parents=True, exist_ok=True)
         settings.export_dir.mkdir(parents=True, exist_ok=True)

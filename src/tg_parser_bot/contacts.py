@@ -29,6 +29,11 @@ def _normalize_phone(raw: str) -> str | None:
     return f"+{digits}" if raw.lstrip().startswith("+") else digits
 
 
+def _has_business_intent_near(text: str, start: int, end: int, radius: int = 140) -> bool:
+    window = text[max(0, start - radius) : min(len(text), end + radius)]
+    return BUSINESS_INTENT_RE.search(window) is not None
+
+
 def extract_public_contacts(
     text: str | None,
     *,
@@ -41,6 +46,8 @@ def extract_public_contacts(
     contacts: list[PublicContact] = []
     seen: set[tuple[str, str]] = set()
     for match in EMAIL_RE.finditer(text):
+        if require_business_intent and not _has_business_intent_near(text, *match.span()):
+            continue
         value = match.group(1).casefold().rstrip(".")
         key = ("email", value)
         if key not in seen:
@@ -48,6 +55,8 @@ def extract_public_contacts(
             seen.add(key)
 
     for match in PHONE_RE.finditer(text):
+        if require_business_intent and not _has_business_intent_near(text, *match.span()):
+            continue
         value = _normalize_phone(match.group(1))
         if value is None:
             continue

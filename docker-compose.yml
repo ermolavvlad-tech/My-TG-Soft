@@ -3,6 +3,17 @@ services:
     build: .
     env_file: .env
     restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     volumes:
-      - ./data:/app/data
+      - tg_parser_data:/app/data
     stop_grace_period: 30s
+
+volumes:
+  tg_parser_data:
