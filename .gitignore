@@ -1,0 +1,26 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Runtime data and Telegram authorization material
+data/*
+!data/.gitkeep
+!data/exports/
+data/exports/*
+!data/exports/.gitkeep
+*.session
+*.session-journal
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
