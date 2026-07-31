@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+from dotenv import load_dotenv
+
+
+class ConfigurationError(ValueError):
+    """Raised when mandatory runtime configuration is missing or invalid."""
+
+
+def _required(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise ConfigurationError(f"Environment variable {name} is required")
+    return value
+
+
+def _positive_int(name: str, default: int | None = None) -> int:
+    raw = os.getenv(name)
+    if raw is None and default is not None:
+        return default
+    try:
+        value = int(raw or "")
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be an integer") from exc
+    if value <= 0:
+        raise ConfigurationError(f"{name} must be positive")
+    return value
+
+
+def _positive_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be a number") from exc
+    if value < 0:
+        raise ConfigurationError(f"{name} cannot be negative")
+    return value
+
+
+def _boolean(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(f"{name} must be true or false")
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    bot_token: str
+    owner_telegram_id: int
+    telegram_api_id: int
+    telegram_api_hash: str
+    session_encryption_key: str
+    database_path: Path
+    export_dir: Path
+    default_message_limit: int = 5_000
+    max_message_limit: int = 100_000
+    max_users_per_job: int = 10_000
+    request_delay_seconds: float = 0.2
+    gender_inference_enabled: bool = True
+    log_level: str = "INFO"
+
+    @classmethod
+    def from_env(cls, env_file: str | Path | None = ".env") -> Settings:
+        if env_file:
+            load_dotenv(env_file)
+
+        encryption_key = _required("SESSION_ENCRYPTION_KEY")
+        try:
+            Fernet(encryption_key.encode("ascii"))
+        except (ValueError, UnicodeEncodeError) as exc:
+            raise ConfigurationError(
+                "SESSION_ENCRYPTION_KEY must be a valid Fernet key; "
+                "run: python -m tg_parser_bot.keygen"
+            ) from exc
+
+        default_limit = _positive_int("DEFAULT_MESSAGE_LIMIT", 5_000)
+        max_limit = _positive_int("MAX_MESSAGE_LIMIT", 100_000)
+        if default_limit > max_limit:
+            raise ConfigurationError("DEFAULT_MESSAGE_LIMIT cannot exceed MAX_MESSAGE_LIMIT")
+
+        settings = cls(
+            bot_token=_required("BOT_TOKEN"),
+            owner_telegram_id=_positive_int("OWNER_TELEGRAM_ID"),
+            telegram_api_id=_positive_int("TELEGRAM_API_ID"),
+            telegram_api_hash=_required("TELEGRAM_API_HASH"),
+            session_encryption_key=encryption_key,
+            database_path=Path(os.getenv("DATABASE_PATH", "data/tg_parser.sqlite3")),
+            export_dir=Path(os.getenv("EXPORT_DIR", "data/exports")),
+            default_message_limit=default_limit,
+            max_message_limit=max_limit,
+            max_users_per_job=_positive_int("MAX_USERS_PER_JOB", 10_000),
+            request_delay_seconds=_positive_float("REQUEST_DELAY_SECONDS", 0.2),
+            gender_inference_enabled=_boolean("GENDER_INFERENCE_ENABLED", True),
+            log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+        )
+        settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+        settings.export_dir.mkdir(parents=True, exist_ok=True)
+        return settings
