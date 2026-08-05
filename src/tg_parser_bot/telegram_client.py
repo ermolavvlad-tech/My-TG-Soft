@@ -62,7 +62,7 @@ class TelegramClientManager:
             self.settings.telegram_api_hash,
             device_model="My-TG-Soft",
             system_version="1.0",
-            app_version="1.0.0",
+            app_version="1.1.0",
             lang_code="ru",
             system_lang_code="ru-RU",
             sequential_updates=True,

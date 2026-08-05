@@ -20,6 +20,15 @@ def test_setup_writes_valid_private_env_file(
         "SESSION_ENCRYPTION_KEY",
         "DATABASE_PATH",
         "EXPORT_DIR",
+        "VPN_MONITOR_ENABLED",
+        "VPN_MONITOR_POLL_SECONDS",
+        "VPN_MONITOR_AUTO_DISCOVERY",
+        "VPN_MONITOR_DISCOVERY_INTERVAL_SECONDS",
+        "VPN_MONITOR_DISCOVERY_MESSAGE_LIMIT",
+        "VPN_MONITOR_BACKFILL_DAYS",
+        "VPN_MONITOR_BATCH_SIZE",
+        "VPN_MONITOR_MAX_BATCHES_PER_CYCLE",
+        "REPORT_TIMEZONE",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path)
@@ -35,6 +44,11 @@ def test_setup_writes_valid_private_env_file(
     settings = Settings.from_env(path)
 
     assert settings.owner_telegram_id == 42
+    assert settings.vpn_monitor_enabled
+    assert settings.vpn_monitor_auto_discovery
+    assert settings.vpn_monitor_discovery_interval_seconds == 21_600
+    assert settings.vpn_monitor_discovery_message_limit == 50
+    assert settings.vpn_monitor_backfill_days == 365
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert "replace_me" not in path.read_text(encoding="utf-8")
     with pytest.raises(FileExistsError):

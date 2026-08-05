@@ -31,6 +31,24 @@ class JobStatus(StrEnum):
     INTERRUPTED = "interrupted"
 
 
+class VpnComplaintCategory(StrEnum):
+    CONNECTION = "connection"
+    SPEED = "speed"
+    STABILITY = "stability"
+    ACCESS = "access"
+    PAYMENT = "payment"
+    SUPPORT = "support"
+    SETUP = "setup"
+    OTHER = "other"
+
+
+class VpnComplaintSeverity(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
 @dataclass(frozen=True, slots=True)
 class ParseFilters:
     premium: bool | None = None
@@ -153,6 +171,35 @@ class UserObservation:
             if key not in existing:
                 self.contacts.append(contact)
                 existing.add(key)
+
+
+@dataclass(frozen=True, slots=True)
+class VpnComplaintMatch:
+    category: VpnComplaintCategory
+    severity: VpnComplaintSeverity
+    score: int
+    confidence: float
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class VpnComplaint:
+    owner_id: int
+    source_id: int
+    telegram_message_id: int
+    sent_at: str
+    text: str
+    category: VpnComplaintCategory
+    severity: VpnComplaintSeverity
+    score: int
+    confidence: float
+    reasons: tuple[str, ...]
+    author_id: int
+    author_username: str | None
+    author_name: str
+    author_premium: bool
+    message_url: str | None
+    reply_to_message_id: int | None = None
 
 
 def profile_matches(profile: UserProfile, filters: ParseFilters) -> bool:

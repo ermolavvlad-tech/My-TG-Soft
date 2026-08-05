@@ -21,6 +21,8 @@ async def run_checks(*, online: bool) -> list[str]:
         database.initialize()
         database.healthcheck()
         results.append("SQLite: ok")
+        database.vpn_monitor_summary(settings.owner_telegram_id)
+        results.append("VPN monitor storage: ok")
 
         cipher = SessionCipher(settings.session_encryption_key)
         probe = "my-tg-soft-healthcheck"

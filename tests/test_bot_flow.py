@@ -9,15 +9,34 @@ from typing import Any, cast
 import pytest
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage, SetMyCommands
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    EditMessageText,
+    SendDocument,
+    SendMessage,
+    SetMyCommands,
+)
 from aiogram.types import CallbackQuery, Chat, InlineKeyboardMarkup, Message, Update, User
 
-from tg_parser_bot.bot import BTN_CONNECT, BTN_PARSE, configure_commands, create_dispatcher
+from tg_parser_bot.bot import (
+    BTN_CONNECT,
+    BTN_MONITOR,
+    BTN_PARSE,
+    configure_commands,
+    create_dispatcher,
+)
 from tg_parser_bot.config import Settings
 from tg_parser_bot.database import Database
 from tg_parser_bot.exporter import Exporter
-from tg_parser_bot.models import ParseMode, ParseOptions
+from tg_parser_bot.models import (
+    ParseMode,
+    ParseOptions,
+    VpnComplaint,
+    VpnComplaintCategory,
+    VpnComplaintSeverity,
+)
 from tg_parser_bot.telegram_client import AuthorizationState, TelegramClientManager
+from tg_parser_bot.vpn_monitor import VpnMonitor
 from tg_parser_bot.worker import JobManager, JobProgressCallback
 
 
@@ -120,6 +139,18 @@ class RecordingJobs:
         return f"job{len(self.options)}"
 
 
+class RecordingMonitor:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+        self.sync_requested = False
+
+    def status(self) -> dict[str, Any]:
+        return self.database.vpn_monitor_summary(42)
+
+    def request_sync(self) -> None:
+        self.sync_requested = True
+
+
 def incoming_message(bot: Bot, message_id: int, text: str) -> Message:
     return Message(
         message_id=message_id,
@@ -171,7 +202,7 @@ async def test_complete_bot_parse_flow_and_stale_button_guard(tmp_path: Path) ->
     )
     await configure_commands(bot)
     configured = next(method for method in session.methods if isinstance(method, SetMyCommands))
-    assert {command.command for command in configured.commands} >= {"resume", "logout"}
+    assert {command.command for command in configured.commands} >= {"resume", "logout", "monitor"}
 
     update_id = 1
 
@@ -256,6 +287,80 @@ async def test_complete_bot_authorization_flow_with_2fa(tmp_path: Path) -> None:
     assert telegram.code == "12345"
     assert telegram.password == "cloud-password"
     assert any(message.text == "✅ Telegram-аккаунт подключён." for message in session.messages)
+
+    await dispatcher.storage.close()
+    await bot.session.close()
+    database.close()
+
+
+@pytest.mark.asyncio
+async def test_complete_vpn_monitor_txt_export_flow(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    database = Database(settings.database_path)
+    database.initialize()
+    source, _ = database.upsert_vpn_source(
+        owner_id=42,
+        peer_id=-100100,
+        target="@vpn_support",
+        title="VPN Support",
+        username="vpn_support",
+        source_kind="vpn",
+        discovered_by="manual",
+        backfill_cutoff_at=None,
+    )
+    database.insert_vpn_complaint(
+        VpnComplaint(
+            owner_id=42,
+            source_id=int(source["id"]),
+            telegram_message_id=10,
+            sent_at=datetime.now(UTC).isoformat(),
+            text="VPN не работает",
+            category=VpnComplaintCategory.CONNECTION,
+            severity=VpnComplaintSeverity.HIGH,
+            score=7,
+            confidence=0.9,
+            reasons=("not_working",),
+            author_id=7,
+            author_username="anna",
+            author_name="Анна",
+            author_premium=False,
+            message_url="https://t.me/vpn_support/10",
+        )
+    )
+    session = RecordingSession()
+    bot = Bot(settings.bot_token, session=session)
+    monitor = RecordingMonitor(database)
+    dispatcher = create_dispatcher(
+        settings,
+        database,
+        cast(TelegramClientManager, AuthorizedTelegram()),
+        cast(JobManager, RecordingJobs()),
+        Exporter(database, settings.export_dir),
+        cast(VpnMonitor, monitor),
+    )
+
+    await dispatcher.feed_update(
+        bot,
+        Update(update_id=1, message=incoming_message(bot, 1, BTN_MONITOR)),
+    )
+    await dispatcher.feed_update(
+        bot,
+        Update(
+            update_id=2,
+            callback_query=callback(bot, "2", "vpn_export_menu", session.messages[-1]),
+        ),
+    )
+    await dispatcher.feed_update(
+        bot,
+        Update(
+            update_id=3,
+            callback_query=callback(bot, "3", "vpn_period:7d", session.messages[-1]),
+        ),
+    )
+
+    documents = [method for method in session.methods if isinstance(method, SendDocument)]
+    assert len(documents) == 1
+    assert "1</b> недовольных" in str(documents[0].caption)
 
     await dispatcher.storage.close()
     await bot.session.close()

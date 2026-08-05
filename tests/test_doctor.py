@@ -24,4 +24,8 @@ async def test_offline_doctor_validates_runtime(
     for name, value in values.items():
         monkeypatch.setenv(name, value)
 
-    assert await run_checks(online=False) == ["SQLite: ok", "Session encryption: ok"]
+    assert await run_checks(online=False) == [
+        "SQLite: ok",
+        "VPN monitor storage: ok",
+        "Session encryption: ok",
+    ]
