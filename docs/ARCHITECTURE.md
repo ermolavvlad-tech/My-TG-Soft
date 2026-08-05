@@ -2,13 +2,13 @@
 
 ## Goal
 
-`My-TG-Soft` is a single-owner Telegram bot that discovers accounts visible to an
-authorized Telegram user in a selected chat, supergroup, broadcast channel, or linked
-discussion. It does not bypass Telegram privacy controls and never sends bulk messages.
+`My-TG-Soft` is a single-owner Telegram bot that discovers visible accounts and continuously
+tracks first-party VPN complaints in explicitly registered sources accessible to an authorized
+Telegram user. It does not bypass Telegram privacy controls and never sends bulk messages.
 
 ## Runtime topology
 
-One Python process contains four deliberately small components:
+One Python process contains five deliberately small components:
 
 1. **Bot UI (aiogram)** — private-chat-only commands, inline menus, authentication flow,
    job creation, progress, cancellation, and exports.
@@ -17,7 +17,9 @@ One Python process contains four deliberately small components:
 3. **Parser worker** — at most one active job. It merges permitted participant listings,
    message authors, and authors from the linked discussion; enriches them with available
    profile fields; handles `FLOOD_WAIT` by waiting; and persists every completed user.
-4. **SQLite repository** — WAL-enabled durable jobs, profiles, per-job evidence, settings,
+4. **VPN monitor** — periodic source discovery/registration, incremental polling, bounded historical
+   backfill, deterministic high-recall complaint classification, and TXT report creation.
+5. **SQLite repository** — WAL-enabled durable jobs, profiles, per-job evidence, settings,
    and encrypted session material. SQLite is intentional for a single-owner bot: no
    network service, queue, or operational moving parts are required. Interrupted jobs can
    be restarted from the bot.
@@ -46,6 +48,16 @@ Each `job_user` stores independent source markers (`participant`, `message_autho
 evidence. Public emails or phone-like strings are only attributed when visibly published
 in that user's own bio or message; the evidence source and snippet are retained.
 
+Each VPN complaint stores the source/message ID pair, original text, UTC timestamp, confirmed
+human sender, category, severity, score, classifier signals, and a direct Telegram link when one
+can be constructed. The unique source/message key makes polling and restart recovery idempotent.
+
+The monitor first catches messages newer than the durable high-water mark and only then continues
+older backfill pages. This prevents historical work from creating a live-data gap. Dedicated VPN
+sources allow complaint language to imply VPN context; general chats discovered through message
+content require an explicit VPN/protocol marker in the complaint itself. A short agreement reply
+inherits context only from a parent message already verified as a complaint.
+
 ## Requested profile fields
 
 - Premium is read from Telegram's `User.premium` flag.
@@ -67,3 +79,6 @@ in that user's own bio or message; the evidence source and snippet are retained.
   guessing, or automatic outreach is implemented.
 - Rate limits are fail-closed: exact Telegram wait durations are honored and jobs can be
   cancelled by the owner.
+- Non-matching chat messages are not persisted by the VPN monitor. Matched complaint text and
+  sender provenance stay in the local SQLite/volume and owner-only TXT exports; operators remain
+  responsible for access, retention, and lawful use of those records.

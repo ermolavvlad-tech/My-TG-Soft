@@ -14,6 +14,7 @@ from tg_parser_bot.database import Database
 from tg_parser_bot.exporter import Exporter
 from tg_parser_bot.security import SessionCipher
 from tg_parser_bot.telegram_client import TelegramClientManager
+from tg_parser_bot.vpn_monitor import VpnMonitor
 from tg_parser_bot.worker import JobManager
 
 logger = logging.getLogger(__name__)
@@ -35,11 +36,17 @@ async def run() -> None:
     cipher = SessionCipher(settings.session_encryption_key)
     telegram = TelegramClientManager(settings, database, cipher)
     jobs = JobManager(settings, database, telegram)
-    exporter = Exporter(database, settings.export_dir)
+    monitor = VpnMonitor(settings, database, telegram)
+    exporter = Exporter(
+        database,
+        settings.export_dir,
+        timezone_name=settings.report_timezone,
+    )
     bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dispatcher = create_dispatcher(settings, database, telegram, jobs, exporter)
+    dispatcher = create_dispatcher(settings, database, telegram, jobs, exporter, monitor)
 
     jobs_started = False
+    monitor_started = False
     try:
         await jobs.start()
         jobs_started = True
@@ -53,11 +60,18 @@ async def run() -> None:
                 "check the token from @BotFather and internet access"
             ) from exc
         logger.info("Bot @%s passed startup validation", me.username or me.id)
+        await monitor.start()
+        monitor_started = True
         await dispatcher.start_polling(
             bot,
             allowed_updates=dispatcher.resolve_used_update_types(),
         )
     finally:
+        if monitor_started:
+            try:
+                await monitor.shutdown()
+            except Exception:
+                logger.exception("Failed to shut down the VPN monitor cleanly")
         if jobs_started:
             try:
                 await jobs.shutdown()

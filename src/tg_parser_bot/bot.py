@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import html
 import re
@@ -34,7 +35,9 @@ from tg_parser_bot.database import Database
 from tg_parser_bot.exporter import Exporter, ExportFormat
 from tg_parser_bot.models import Gender, JobStatus, ParseFilters, ParseMode, ParseOptions
 from tg_parser_bot.parser import Progress
+from tg_parser_bot.report_periods import ReportPeriod, parse_custom_period, preset_period
 from tg_parser_bot.telegram_client import TelegramAuthorizationError, TelegramClientManager
+from tg_parser_bot.vpn_monitor import VpnMonitor, VpnMonitorError
 from tg_parser_bot.worker import JobManager, JobProgressCallback
 
 BTN_CONNECT = "🔐 Подключить Telegram"
@@ -42,6 +45,7 @@ BTN_PARSE = "▶️ Новый парсинг"
 BTN_JOBS = "📋 Задания"
 BTN_FILTERS = "⚙️ Фильтры"
 BTN_STATUS = "📊 Статус"
+BTN_MONITOR = "📡 VPN-монитор"
 BTN_HELP = "❓ Помощь"
 
 FINAL_STAGES = {"completed", "failed", "cancelled", "interrupted"}
@@ -58,6 +62,11 @@ class ParseStates(StatesGroup):
     mode = State()
     message_limit = State()
     period = State()
+
+
+class MonitorStates(StatesGroup):
+    add_source = State()
+    custom_period = State()
 
 
 class OwnerOnlyMiddleware(BaseMiddleware):
@@ -91,8 +100,9 @@ def main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text=BTN_PARSE), KeyboardButton(text=BTN_JOBS)],
-            [KeyboardButton(text=BTN_FILTERS), KeyboardButton(text=BTN_STATUS)],
-            [KeyboardButton(text=BTN_CONNECT), KeyboardButton(text=BTN_HELP)],
+            [KeyboardButton(text=BTN_MONITOR), KeyboardButton(text=BTN_STATUS)],
+            [KeyboardButton(text=BTN_FILTERS), KeyboardButton(text=BTN_CONNECT)],
+            [KeyboardButton(text=BTN_HELP)],
         ],
         resize_keyboard=True,
         input_field_placeholder="Выберите действие",
@@ -150,6 +160,82 @@ def days_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="❌ Отмена", callback_data="flow:cancel")],
         ]
     )
+
+
+def monitor_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔎 Найти VPN-чаты", callback_data="vpn_discover"),
+                InlineKeyboardButton(text="➕ Добавить", callback_data="vpn_add"),
+            ],
+            [
+                InlineKeyboardButton(text="📚 Источники", callback_data="vpn_sources"),
+                InlineKeyboardButton(text="📄 Скачать TXT", callback_data="vpn_export_menu"),
+            ],
+            [InlineKeyboardButton(text="🔄 Сканировать сейчас", callback_data="vpn_sync")],
+        ]
+    )
+
+
+def vpn_period_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Сегодня", callback_data="vpn_period:today"),
+                InlineKeyboardButton(text="24 часа", callback_data="vpn_period:24h"),
+                InlineKeyboardButton(text="3 дня", callback_data="vpn_period:3d"),
+            ],
+            [
+                InlineKeyboardButton(text="7 дней", callback_data="vpn_period:7d"),
+                InlineKeyboardButton(text="30 дней", callback_data="vpn_period:30d"),
+                InlineKeyboardButton(text="90 дней", callback_data="vpn_period:90d"),
+            ],
+            [
+                InlineKeyboardButton(text="365 дней", callback_data="vpn_period:365d"),
+                InlineKeyboardButton(text="Всё собранное", callback_data="vpn_period:all"),
+            ],
+            [InlineKeyboardButton(text="🗓 Свой период", callback_data="vpn_period:custom")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="flow:cancel")],
+        ]
+    )
+
+
+def vpn_sources_keyboard(
+    sources: list[dict[str, Any]],
+    *,
+    page: int = 0,
+    total: int | None = None,
+    page_size: int = 20,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for source in sources[:30]:
+        state = "✅" if source["active"] else "⏸"
+        title = str(source["title"])
+        if len(title) > 34:
+            title = f"{title[:31]}…"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{state} {title}",
+                    callback_data=f"vpn_source:{source['id']}:toggle:{page}",
+                )
+            ]
+        )
+    total = len(sources) if total is None else total
+    navigation: list[InlineKeyboardButton] = []
+    if page > 0:
+        navigation.append(
+            InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vpn_sources:{page - 1}")
+        )
+    if (page + 1) * page_size < total:
+        navigation.append(
+            InlineKeyboardButton(text="Дальше ➡️", callback_data=f"vpn_sources:{page + 1}")
+        )
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton(text="⬅️ К монитору", callback_data="vpn_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def job_keyboard(job_id: str, *, running: bool = False) -> InlineKeyboardMarkup:
@@ -335,6 +421,37 @@ def progress_text(job_id: str, snapshot: Progress) -> str:
     )
 
 
+def vpn_monitor_text(status: dict[str, Any]) -> str:
+    active = int(status.get("active_sources") or 0)
+    total = int(status.get("total_sources") or 0)
+    complete = int(status.get("backfill_complete_sources") or 0)
+    errors = int(status.get("error_sources") or 0)
+    last_success = status.get("last_success_at") or "ещё нет"
+    flood_wait = int(status.get("flood_wait_seconds") or 0)
+    wait_line = f"\n⏳ FLOOD_WAIT: <b>{flood_wait} с</b>" if flood_wait else ""
+    discovery_line = (
+        "Автопоиск новых чатов: <b>включён</b>\n"
+        if status.get("auto_discovery")
+        else "Автопоиск новых чатов: <b>выключен</b>\n"
+    )
+    return (
+        "<b>📡 VPN-монитор</b>\n\n"
+        f"Источники: <b>{active}</b> активных / {total} всего\n"
+        f"История дособрана: <b>{complete}/{active}</b>\n"
+        f"Источники с ошибкой: <b>{errors}</b>\n"
+        f"Просмотрено сообщений: <b>{int(status.get('messages_scanned') or 0)}</b>\n"
+        f"Жалоб: <b>{int(status.get('complaints_24h') or 0)}</b> за 24ч / "
+        f"<b>{int(status.get('complaints_7d') or 0)}</b> за 7д / "
+        f"<b>{int(status.get('complaints_30d') or 0)}</b> за 30д / "
+        f"<b>{int(status.get('total_complaints') or 0)}</b> всего\n"
+        f"{discovery_line}"
+        f"Последний успешный сбор: <code>{html.escape(str(last_success))}</code>"
+        f"{wait_line}\n\n"
+        "Покрытие = чаты, доступные подключённому аккаунту и добавленные в монитор. "
+        "Telegram не даёт глобальную ленту всех чужих чатов."
+    )
+
+
 async def safe_delete(message: Message) -> None:
     with contextlib.suppress(TelegramBadRequest):
         await message.delete()
@@ -346,6 +463,7 @@ def create_dispatcher(
     telegram: TelegramClientManager,
     jobs: JobManager,
     exporter: Exporter,
+    vpn_monitor: VpnMonitor | None = None,
 ) -> Dispatcher:
     router = Router(name="owner-ui")
     middleware = OwnerOnlyMiddleware(settings.owner_telegram_id)
@@ -366,9 +484,16 @@ def create_dispatcher(
                 auth += f" (+{html.escape(state.phone.lstrip('+'))})"
         else:
             auth = "❌ не подключён"
+        monitor_status = (
+            vpn_monitor.status()
+            if vpn_monitor
+            else database.vpn_monitor_summary(settings.owner_telegram_id)
+        )
         await message.answer(
             f"<b>Статус My-TG-Soft</b>\n\nTelegram-аккаунт: {auth}\n"
-            f"Активное задание: <code>{active}</code>",
+            f"Активное задание: <code>{active}</code>\n"
+            f"VPN-источников: <b>{int(monitor_status.get('active_sources') or 0)}</b>\n"
+            f"Жалоб за 24ч: <b>{int(monitor_status.get('complaints_24h') or 0)}</b>",
             reply_markup=main_keyboard(),
         )
 
@@ -418,6 +543,96 @@ def create_dispatcher(
         except Exception as exc:
             await message.answer(f"❌ Ошибка экспорта: {html.escape(str(exc))}")
 
+    async def send_vpn_export(message: Message, period: ReportPeriod) -> None:
+        notice = await message.answer("⏳ Готовлю TXT со всеми жалобами…")
+        try:
+            result = await asyncio.to_thread(
+                exporter.export_vpn_complaints,
+                settings.owner_telegram_id,
+                period,
+            )
+            coverage = (
+                vpn_monitor.status()
+                if vpn_monitor
+                else database.vpn_monitor_summary(settings.owner_telegram_id)
+            )
+            active_sources = int(coverage.get("active_sources") or 0)
+            complete_sources = int(coverage.get("backfill_complete_sources") or 0)
+            coverage_note = (
+                "\n⚠️ История ещё дособирается: "
+                f"{complete_sources}/{active_sources} источников готовы."
+                if complete_sources < active_sources
+                else ""
+            )
+            await notice.edit_text(
+                f"✅ Найдено <b>{result.rows}</b> жалоб. "
+                f"Файлов: <b>{len(result.paths)}</b>.{coverage_note}"
+            )
+            for index, path in enumerate(result.paths, 1):
+                part = f"\nЧасть {index}/{len(result.paths)}" if len(result.paths) > 1 else ""
+                await message.answer_document(
+                    FSInputFile(path),
+                    caption=(
+                        f"📄 <b>{result.rows}</b> недовольных сообщений\n"
+                        f"Период: <b>{html.escape(period.label)}</b>{part}"
+                    ),
+                )
+        except Exception as exc:
+            await notice.edit_text(f"❌ Ошибка TXT-экспорта: {html.escape(str(exc))}")
+
+    async def show_monitor_menu(message: Message, *, edit: bool = False) -> None:
+        if vpn_monitor is None:
+            text = "❌ VPN-монитор не подключён к этому запуску."
+            if edit:
+                await message.edit_text(text)
+            else:
+                await message.answer(text)
+            return
+        text = vpn_monitor_text(vpn_monitor.status())
+        if edit:
+            await message.edit_text(text, reply_markup=monitor_keyboard())
+        else:
+            await message.answer(text, reply_markup=monitor_keyboard())
+
+    async def show_vpn_sources(message: Message, page: int) -> None:
+        page_size = 20
+        total = int(database.vpn_monitor_summary(settings.owner_telegram_id)["total_sources"])
+        last_page = max(0, (total - 1) // page_size)
+        page = min(max(0, page), last_page)
+        sources = database.list_vpn_sources(
+            settings.owner_telegram_id,
+            limit=page_size,
+            offset=page * page_size,
+        )
+        if not sources:
+            await message.edit_text(
+                "Источников пока нет. Запустите автопоиск или добавьте чат вручную.",
+                reply_markup=monitor_keyboard(),
+            )
+            return
+        lines = [
+            f"<b>VPN-источники</b> — страница {page + 1}/{last_page + 1}",
+            "Нажатие включает или приостанавливает источник.",
+            "",
+        ]
+        for source in sources:
+            active = "✅" if source["active"] else "⏸"
+            history = "готова" if source["backfill_complete"] else "досбор"
+            error = " ⚠️" if source.get("last_error") else ""
+            lines.append(
+                f"{active} <b>{html.escape(str(source['title']))}</b> — {history}{error}, "
+                f"жалоб: {int(source['complaints_found'])}"
+            )
+        await message.edit_text(
+            "\n".join(lines),
+            reply_markup=vpn_sources_keyboard(
+                sources,
+                page=page,
+                total=total,
+                page_size=page_size,
+            ),
+        )
+
     async def queue_job(message: Message, state: FSMContext, days: int | None) -> str | None:
         data = await state.get_data()
         required = {"target", "mode", "message_limit"}
@@ -455,10 +670,10 @@ def create_dispatcher(
     async def command_start(message: Message, state: FSMContext) -> None:
         await state.clear()
         await message.answer(
-            "<b>My-TG-Soft</b> — парсер доступных Telegram-профилей.\n\n"
+            "<b>My-TG-Soft</b> — парсер и VPN-монитор.\n\n"
             "1. Подключите свой Telegram-аккаунт.\n"
-            "2. Задайте фильтры.\n"
-            "3. Отправьте @username или t.me-ссылку группы/канала.\n\n"
+            "2. Для контактов запустите парсинг.\n"
+            "3. Для жалоб откройте «📡 VPN-монитор» и добавьте источники.\n\n"
             "Бот видит только те данные, которые Telegram отдаёт вашему аккаунту.",
             reply_markup=main_keyboard(),
         )
@@ -471,6 +686,7 @@ def create_dispatcher(
             "/connect — подключить Telegram-аккаунт\n"
             "/parse — новое задание\n"
             "/filters — Premium, bio, фото, пол\n"
+            "/monitor — жалобы на VPN и TXT-отчёты\n"
             "/jobs — последние задания\n"
             "/export [id] [csv|xlsx] — скачать результат\n"
             "/cancel [id] — отменить\n"
@@ -487,6 +703,171 @@ def create_dispatcher(
     @router.message(F.text == BTN_STATUS)
     async def command_status(message: Message) -> None:
         await show_status(message)
+
+    @router.message(Command("monitor"))
+    @router.message(F.text == BTN_MONITOR)
+    async def command_monitor(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await show_monitor_menu(message)
+
+    @router.callback_query(F.data == "vpn_menu")
+    async def callback_vpn_menu(callback: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        if isinstance(callback.message, Message):
+            await show_monitor_menu(callback.message, edit=True)
+        await callback.answer()
+
+    @router.callback_query(F.data == "vpn_discover")
+    async def callback_vpn_discover(callback: CallbackQuery) -> None:
+        if vpn_monitor is None:
+            await callback.answer("Монитор недоступен", show_alert=True)
+            return
+        await callback.answer("Ищу VPN-чаты…")
+        if isinstance(callback.message, Message):
+            await callback.message.edit_text("⏳ Читаю список диалогов Telegram…")
+        try:
+            result = await vpn_monitor.discover_sources()
+        except (VpnMonitorError, TelegramAuthorizationError) as exc:
+            if isinstance(callback.message, Message):
+                await callback.message.edit_text(
+                    f"❌ {html.escape(str(exc))}", reply_markup=monitor_keyboard()
+                )
+            return
+        if isinstance(callback.message, Message):
+            await callback.message.edit_text(
+                "✅ <b>Синхронизация завершена</b>\n\n"
+                f"Диалогов проверено: <b>{result.dialogs_scanned}</b>\n"
+                f"VPN-кандидатов: <b>{result.candidates}</b>\n"
+                f"Новых источников: <b>{result.created}</b>\n"
+                f"Уже были добавлены: <b>{result.already_registered}</b>\n\n"
+                "Автопоиск проверяет название и недавние сообщения. В общих чатах жалоба "
+                "считается VPN-жалобой только при явном VPN/протокольном контексте.",
+                reply_markup=monitor_keyboard(),
+            )
+
+    @router.callback_query(F.data == "vpn_add")
+    async def callback_vpn_add(callback: CallbackQuery, state: FSMContext) -> None:
+        if vpn_monitor is None:
+            await callback.answer("Монитор недоступен", show_alert=True)
+            return
+        await state.set_state(MonitorStates.add_source)
+        if isinstance(callback.message, Message):
+            await callback.message.edit_text(
+                "Отправьте <b>@username</b>, t.me-ссылку или ID VPN-чата.\n\n"
+                "Если дать канал, бот сам возьмёт его связанное обсуждение. "
+                "Аккаунт уже должен иметь доступ.",
+                reply_markup=cancel_keyboard(),
+            )
+        await callback.answer()
+
+    @router.message(MonitorStates.add_source)
+    async def monitor_add_source(message: Message, state: FSMContext) -> None:
+        if vpn_monitor is None:
+            await state.clear()
+            await message.answer("❌ Монитор недоступен.")
+            return
+        try:
+            target = normalize_target(message.text or "")
+            result = await vpn_monitor.add_source(target)
+        except (ValueError, VpnMonitorError, TelegramAuthorizationError) as exc:
+            await message.answer(f"❌ {html.escape(str(exc))}")
+            return
+        await state.clear()
+        note = "добавлен" if result.created else "уже был добавлен и включён"
+        discussion = "\n💬 Взято связанное обсуждение." if result.redirected_to_discussion else ""
+        await message.answer(
+            f"✅ Источник <b>{html.escape(str(result.source['title']))}</b> {note}."
+            f"{discussion}\nСбор и досбор истории запущены.",
+            reply_markup=monitor_keyboard(),
+        )
+
+    @router.callback_query(F.data.startswith("vpn_sources"))
+    async def callback_vpn_sources(callback: CallbackQuery) -> None:
+        if not isinstance(callback.message, Message):
+            await callback.answer()
+            return
+        parts = (callback.data or "").split(":", 1)
+        page = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 0
+        await show_vpn_sources(callback.message, page)
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("vpn_source:"))
+    async def callback_vpn_source(callback: CallbackQuery) -> None:
+        parts = (callback.data or "").split(":")
+        if (
+            len(parts) not in {3, 4}
+            or parts[2] != "toggle"
+            or not parts[1].isdigit()
+            or len(parts) == 4
+            and not parts[3].isdigit()
+        ):
+            await callback.answer("Неверная кнопка", show_alert=True)
+            return
+        source_id = int(parts[1])
+        source = database.get_vpn_source(source_id, settings.owner_telegram_id)
+        if source is None:
+            await callback.answer("Источник не найден", show_alert=True)
+            return
+        active = not bool(source["active"])
+        page = int(parts[3]) if len(parts) == 4 else 0
+        database.set_vpn_source_active(source_id, settings.owner_telegram_id, active)
+        if active and vpn_monitor:
+            vpn_monitor.request_sync()
+        await callback.answer("Источник включён" if active else "Источник приостановлен")
+        if isinstance(callback.message, Message):
+            await show_vpn_sources(callback.message, page)
+
+    @router.callback_query(F.data == "vpn_sync")
+    async def callback_vpn_sync(callback: CallbackQuery) -> None:
+        if vpn_monitor is None:
+            await callback.answer("Монитор недоступен", show_alert=True)
+            return
+        vpn_monitor.request_sync()
+        await callback.answer("Сканирование запущено")
+
+    @router.callback_query(F.data == "vpn_export_menu")
+    async def callback_vpn_export_menu(callback: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        if isinstance(callback.message, Message):
+            await callback.message.edit_text(
+                "За какой период скачать все недовольные сообщения?",
+                reply_markup=vpn_period_keyboard(),
+            )
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith("vpn_period:"))
+    async def callback_vpn_period(callback: CallbackQuery, state: FSMContext) -> None:
+        key = (callback.data or "").split(":", 1)[1]
+        if key == "custom":
+            await state.set_state(MonitorStates.custom_period)
+            if isinstance(callback.message, Message):
+                await callback.message.edit_text(
+                    "Введите даты включительно:\n<code>01.08.2026 - 06.08.2026</code>",
+                    reply_markup=cancel_keyboard(),
+                )
+            await callback.answer()
+            return
+        try:
+            period = preset_period(key, timezone_name=settings.report_timezone)
+        except ValueError as exc:
+            await callback.answer(str(exc), show_alert=True)
+            return
+        await state.clear()
+        if isinstance(callback.message, Message):
+            await callback.answer("Готовлю TXT…")
+            await send_vpn_export(callback.message, period)
+        else:
+            await callback.answer()
+
+    @router.message(MonitorStates.custom_period)
+    async def monitor_custom_period(message: Message, state: FSMContext) -> None:
+        try:
+            period = parse_custom_period(message.text or "", timezone_name=settings.report_timezone)
+        except ValueError as exc:
+            await message.answer(f"❌ {html.escape(str(exc))}")
+            return
+        await state.clear()
+        await send_vpn_export(message, period)
 
     @router.message(Command("connect"))
     @router.message(F.text == BTN_CONNECT)
@@ -552,6 +933,8 @@ def create_dispatcher(
             )
             return
         await state.clear()
+        if vpn_monitor:
+            vpn_monitor.request_discovery()
         await message.answer("✅ Telegram-аккаунт подключён.", reply_markup=main_keyboard())
 
     @router.message(AuthStates.password)
@@ -567,6 +950,8 @@ def create_dispatcher(
             await message.answer(f"❌ {html.escape(str(exc))}")
             return
         await state.clear()
+        if vpn_monitor:
+            vpn_monitor.request_discovery()
         await message.answer("✅ Telegram-аккаунт подключён.", reply_markup=main_keyboard())
 
     @router.message(Command("logout"))
@@ -598,11 +983,16 @@ def create_dispatcher(
                     "Сначала отмените активные задания через /jobs.", show_alert=True
                 )
                 return
+            if vpn_monitor:
+                await vpn_monitor.shutdown()
             try:
                 await telegram.log_out()
             except TelegramAuthorizationError as exc:
                 await callback.answer(str(exc), show_alert=True)
                 return
+            finally:
+                if vpn_monitor:
+                    await vpn_monitor.start()
             if isinstance(callback.message, Message):
                 await callback.message.edit_text("✅ Telegram-аккаунт отключён.")
         elif isinstance(callback.message, Message):
@@ -756,6 +1146,10 @@ def create_dispatcher(
     async def callback_stale_parse(callback: CallbackQuery) -> None:
         await callback.answer("Кнопка устарела. Начните заново: /parse", show_alert=True)
 
+    @router.callback_query(F.data.startswith("vpn_"))
+    async def callback_stale_vpn(callback: CallbackQuery) -> None:
+        await callback.answer("Кнопка устарела. Откройте монитор: /monitor", show_alert=True)
+
     @router.callback_query(F.data == "flow:cancel")
     async def callback_flow_cancel(callback: CallbackQuery, state: FSMContext) -> None:
         await telegram.cancel_authorization()
@@ -864,6 +1258,7 @@ async def configure_commands(bot: Bot) -> None:
             BotCommand(command="connect", description="Подключить Telegram-аккаунт"),
             BotCommand(command="parse", description="Новый парсинг"),
             BotCommand(command="filters", description="Фильтры результата"),
+            BotCommand(command="monitor", description="VPN-жалобы и TXT-отчёты"),
             BotCommand(command="jobs", description="Задания"),
             BotCommand(command="export", description="Скачать CSV/XLSX"),
             BotCommand(command="cancel", description="Отменить задание"),

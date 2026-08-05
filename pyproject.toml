@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "my-tg-soft"
-version = "1.0.0"
-description = "Telegram bot for compliant contact discovery in accessible chats and channels"
+version = "1.1.0"
+description = "Telegram bot for contact discovery and source-first VPN complaint monitoring"
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
 license = "MIT"

@@ -61,6 +61,19 @@ def test_session_cipher_round_trip_and_wrong_key() -> None:
         ("BOT_TOKEN", "123:replace_me", "BOT_TOKEN"),
         ("TELEGRAM_API_HASH", "replace_me", "TELEGRAM_API_HASH"),
         ("LOG_LEVEL", "verbose", "LOG_LEVEL"),
+        ("VPN_MONITOR_POLL_SECONDS", "1", "VPN_MONITOR_POLL_SECONDS"),
+        (
+            "VPN_MONITOR_DISCOVERY_INTERVAL_SECONDS",
+            "299",
+            "VPN_MONITOR_DISCOVERY_INTERVAL_SECONDS",
+        ),
+        (
+            "VPN_MONITOR_DISCOVERY_MESSAGE_LIMIT",
+            "201",
+            "VPN_MONITOR_DISCOVERY_MESSAGE_LIMIT",
+        ),
+        ("VPN_MONITOR_BATCH_SIZE", "6000", "VPN_MONITOR_BATCH_SIZE"),
+        ("REPORT_TIMEZONE", "Mars/Olympus", "REPORT_TIMEZONE"),
     ],
 )
 def test_settings_reject_placeholder_or_invalid_values(

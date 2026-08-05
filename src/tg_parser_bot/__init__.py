@@ -1,3 +1,3 @@
-"""My-TG-Soft Telegram contact parser."""
+"""My-TG-Soft Telegram contact parser and VPN complaint monitor."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

@@ -4,6 +4,7 @@ import json
 import sqlite3
 import threading
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from tg_parser_bot.models import (
     ParseFilters,
     ParseOptions,
     UserObservation,
+    VpnComplaint,
     utc_now,
 )
 
@@ -108,6 +110,64 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_job_users_job ON job_users(job_id);
+
+                CREATE TABLE IF NOT EXISTS vpn_monitor_sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id INTEGER NOT NULL,
+                    peer_id INTEGER NOT NULL,
+                    target TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    username TEXT,
+                    source_kind TEXT NOT NULL DEFAULT 'vpn',
+                    discovered_by TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    last_message_id INTEGER NOT NULL DEFAULT 0,
+                    backfill_before_id INTEGER,
+                    backfill_cutoff_at TEXT,
+                    backfill_complete INTEGER NOT NULL DEFAULT 0,
+                    messages_scanned INTEGER NOT NULL DEFAULT 0,
+                    complaints_found INTEGER NOT NULL DEFAULT 0,
+                    last_scanned_at TEXT,
+                    last_success_at TEXT,
+                    last_error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(owner_id, peer_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_vpn_sources_owner_active
+                    ON vpn_monitor_sources(owner_id, active, title);
+
+                CREATE TABLE IF NOT EXISTS vpn_complaints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_id INTEGER NOT NULL,
+                    source_id INTEGER NOT NULL
+                        REFERENCES vpn_monitor_sources(id) ON DELETE CASCADE,
+                    telegram_message_id INTEGER NOT NULL,
+                    sent_at TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    score INTEGER NOT NULL,
+                    confidence REAL NOT NULL,
+                    reasons_json TEXT NOT NULL,
+                    author_id INTEGER NOT NULL,
+                    author_username TEXT,
+                    author_name TEXT NOT NULL,
+                    author_premium INTEGER NOT NULL DEFAULT 0,
+                    message_url TEXT,
+                    reply_to_message_id INTEGER,
+                    collected_at TEXT NOT NULL,
+                    UNIQUE(source_id, telegram_message_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_vpn_complaints_owner_sent
+                    ON vpn_complaints(owner_id, sent_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_vpn_complaints_source_sent
+                    ON vpn_complaints(source_id, sent_at DESC);
+
+                UPDATE schema_version SET version = 2 WHERE version < 2;
                 """
             )
 
@@ -454,3 +514,292 @@ class Database:
             )
             results.append(item)
         return results
+
+    def upsert_vpn_source(
+        self,
+        *,
+        owner_id: int,
+        peer_id: int,
+        target: str,
+        title: str,
+        username: str | None,
+        source_kind: str,
+        discovered_by: str,
+        backfill_cutoff_at: str | None,
+        reactivate: bool = True,
+    ) -> tuple[dict[str, Any], bool]:
+        now = utc_now()
+        with self._lock, self._connection:
+            existing = self._connection.execute(
+                "SELECT id FROM vpn_monitor_sources WHERE owner_id = ? AND peer_id = ?",
+                (owner_id, peer_id),
+            ).fetchone()
+            self._connection.execute(
+                """
+                INSERT INTO vpn_monitor_sources(
+                    owner_id, peer_id, target, title, username, source_kind,
+                    discovered_by, backfill_cutoff_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(owner_id, peer_id) DO UPDATE SET
+                    target = excluded.target,
+                    title = excluded.title,
+                    username = excluded.username,
+                    source_kind = CASE
+                        WHEN vpn_monitor_sources.discovered_by = 'manual'
+                        THEN vpn_monitor_sources.source_kind
+                        WHEN vpn_monitor_sources.source_kind = 'vpn'
+                        THEN vpn_monitor_sources.source_kind
+                        ELSE excluded.source_kind
+                    END,
+                    discovered_by = CASE
+                        WHEN vpn_monitor_sources.discovered_by = 'manual'
+                        THEN vpn_monitor_sources.discovered_by
+                        ELSE excluded.discovered_by
+                    END,
+                    active = CASE
+                        WHEN ? = 1 THEN 1
+                        ELSE vpn_monitor_sources.active
+                    END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    owner_id,
+                    peer_id,
+                    target,
+                    title,
+                    username,
+                    source_kind,
+                    discovered_by,
+                    backfill_cutoff_at,
+                    now,
+                    now,
+                    int(reactivate),
+                ),
+            )
+            row = self._connection.execute(
+                "SELECT * FROM vpn_monitor_sources WHERE owner_id = ? AND peer_id = ?",
+                (owner_id, peer_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("Failed to save VPN monitor source")
+        return self._vpn_source_row(row), existing is None
+
+    def get_vpn_source(self, source_id: int, owner_id: int | None = None) -> dict[str, Any] | None:
+        query = "SELECT * FROM vpn_monitor_sources WHERE id = ?"
+        params: tuple[Any, ...] = (source_id,)
+        if owner_id is not None:
+            query += " AND owner_id = ?"
+            params = (source_id, owner_id)
+        with self._lock:
+            row = self._connection.execute(query, params).fetchone()
+        return self._vpn_source_row(row) if row else None
+
+    def list_vpn_sources(
+        self,
+        owner_id: int,
+        *,
+        active_only: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM vpn_monitor_sources WHERE owner_id = ?"
+        params: list[Any] = [owner_id]
+        if active_only:
+            query += " AND active = 1"
+        query += " ORDER BY active DESC, title COLLATE NOCASE, id"
+        if limit is not None:
+            query += " LIMIT ? OFFSET ?"
+            params.extend((limit, max(0, offset)))
+        with self._lock:
+            rows = self._connection.execute(query, tuple(params)).fetchall()
+        return [self._vpn_source_row(row) for row in rows]
+
+    def set_vpn_source_active(self, source_id: int, owner_id: int, active: bool) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """
+                UPDATE vpn_monitor_sources SET active = ?, updated_at = ?
+                WHERE id = ? AND owner_id = ?
+                """,
+                (int(active), utc_now(), source_id, owner_id),
+            )
+        return cursor.rowcount == 1
+
+    def record_vpn_source_scan(
+        self,
+        source_id: int,
+        *,
+        last_message_id: int,
+        backfill_before_id: int | None,
+        backfill_complete: bool,
+        messages_scanned: int,
+    ) -> None:
+        now = utc_now()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                UPDATE vpn_monitor_sources SET
+                    last_message_id = MAX(last_message_id, ?),
+                    backfill_before_id = ?,
+                    backfill_complete = ?,
+                    messages_scanned = messages_scanned + ?,
+                    last_scanned_at = ?,
+                    last_success_at = ?,
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    last_message_id,
+                    backfill_before_id,
+                    int(backfill_complete),
+                    messages_scanned,
+                    now,
+                    now,
+                    now,
+                    source_id,
+                ),
+            )
+
+    def record_vpn_source_failure(self, source_id: int, error: str) -> None:
+        now = utc_now()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                UPDATE vpn_monitor_sources SET last_scanned_at = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, error[:1000], now, source_id),
+            )
+
+    def insert_vpn_complaint(self, complaint: VpnComplaint) -> bool:
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """
+                INSERT OR IGNORE INTO vpn_complaints(
+                    owner_id, source_id, telegram_message_id, sent_at, text,
+                    category, severity, score, confidence, reasons_json,
+                    author_id, author_username, author_name, author_premium,
+                    message_url, reply_to_message_id, collected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    complaint.owner_id,
+                    complaint.source_id,
+                    complaint.telegram_message_id,
+                    complaint.sent_at,
+                    complaint.text,
+                    complaint.category.value,
+                    complaint.severity.value,
+                    complaint.score,
+                    complaint.confidence,
+                    json.dumps(complaint.reasons, ensure_ascii=False),
+                    complaint.author_id,
+                    complaint.author_username,
+                    complaint.author_name,
+                    int(complaint.author_premium),
+                    complaint.message_url,
+                    complaint.reply_to_message_id,
+                    utc_now(),
+                ),
+            )
+            inserted = cursor.rowcount == 1
+            if inserted:
+                self._connection.execute(
+                    """
+                    UPDATE vpn_monitor_sources
+                    SET complaints_found = complaints_found + 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (utc_now(), complaint.source_id),
+                )
+        return inserted
+
+    def is_vpn_complaint(self, source_id: int, telegram_message_id: int) -> bool:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT 1 FROM vpn_complaints
+                WHERE source_id = ? AND telegram_message_id = ?
+                """,
+                (source_id, telegram_message_id),
+            ).fetchone()
+        return row is not None
+
+    def list_vpn_complaints(
+        self,
+        owner_id: int,
+        *,
+        start_at: str | None = None,
+        end_at: str | None = None,
+    ) -> list[dict[str, Any]]:
+        query = """
+            SELECT c.*, s.title AS source_title, s.username AS source_username,
+                   s.peer_id AS source_peer_id
+            FROM vpn_complaints c
+            JOIN vpn_monitor_sources s ON s.id = c.source_id
+            WHERE c.owner_id = ?
+        """
+        params: list[Any] = [owner_id]
+        if start_at is not None:
+            query += " AND c.sent_at >= ?"
+            params.append(start_at)
+        if end_at is not None:
+            query += " AND c.sent_at < ?"
+            params.append(end_at)
+        query += " ORDER BY c.sent_at, c.source_id, c.telegram_message_id"
+        with self._lock:
+            rows = self._connection.execute(query, tuple(params)).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["author_premium"] = bool(item["author_premium"])
+            item["reasons"] = tuple(json.loads(str(item.pop("reasons_json"))))
+            results.append(item)
+        return results
+
+    def vpn_monitor_summary(self, owner_id: int) -> dict[str, Any]:
+        now = datetime.now(UTC)
+        thresholds = [
+            (now - timedelta(hours=24)).isoformat(),
+            (now - timedelta(days=7)).isoformat(),
+            (now - timedelta(days=30)).isoformat(),
+        ]
+        with self._lock:
+            source_row = self._connection.execute(
+                """
+                SELECT COUNT(*) AS total_sources,
+                       COALESCE(SUM(active), 0) AS active_sources,
+                       COALESCE(SUM(CASE WHEN active = 1 AND backfill_complete = 1
+                                         THEN 1 ELSE 0 END), 0) AS backfill_complete_sources,
+                       COALESCE(SUM(CASE WHEN active = 1 AND last_error IS NOT NULL
+                                         THEN 1 ELSE 0 END), 0) AS error_sources,
+                       MAX(last_success_at) AS last_success_at,
+                       COALESCE(SUM(messages_scanned), 0) AS messages_scanned
+                FROM vpn_monitor_sources WHERE owner_id = ?
+                """,
+                (owner_id,),
+            ).fetchone()
+            complaint_row = self._connection.execute(
+                """
+                SELECT COUNT(*) AS total_complaints,
+                       COALESCE(SUM(CASE WHEN sent_at >= ? THEN 1 ELSE 0 END), 0)
+                           AS complaints_24h,
+                       COALESCE(SUM(CASE WHEN sent_at >= ? THEN 1 ELSE 0 END), 0)
+                           AS complaints_7d,
+                       COALESCE(SUM(CASE WHEN sent_at >= ? THEN 1 ELSE 0 END), 0)
+                           AS complaints_30d,
+                       MIN(sent_at) AS oldest_complaint_at,
+                       MAX(sent_at) AS newest_complaint_at
+                FROM vpn_complaints WHERE owner_id = ?
+                """,
+                (*thresholds, owner_id),
+            ).fetchone()
+        return {**dict(source_row or {}), **dict(complaint_row or {})}
+
+    @staticmethod
+    def _vpn_source_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["active"] = bool(item["active"])
+        item["backfill_complete"] = bool(item["backfill_complete"])
+        return item

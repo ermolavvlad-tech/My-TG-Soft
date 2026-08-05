@@ -53,6 +53,15 @@ def render_env(values: SetupValues) -> str:
         "MAX_USERS_PER_JOB=10000\n"
         "REQUEST_DELAY_SECONDS=0.20\n"
         "GENDER_INFERENCE_ENABLED=true\n"
+        "VPN_MONITOR_ENABLED=true\n"
+        "VPN_MONITOR_POLL_SECONDS=30\n"
+        "VPN_MONITOR_AUTO_DISCOVERY=true\n"
+        "VPN_MONITOR_DISCOVERY_INTERVAL_SECONDS=21600\n"
+        "VPN_MONITOR_DISCOVERY_MESSAGE_LIMIT=50\n"
+        "VPN_MONITOR_BACKFILL_DAYS=365\n"
+        "VPN_MONITOR_BATCH_SIZE=1000\n"
+        "VPN_MONITOR_MAX_BATCHES_PER_CYCLE=3\n"
+        "REPORT_TIMEZONE=Europe/Moscow\n"
         "LOG_LEVEL=INFO\n"
     )
 
